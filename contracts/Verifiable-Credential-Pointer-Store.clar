@@ -5,6 +5,10 @@
 (define-constant ERR_INVALID_CREDENTIAL (err u104))
 (define-constant ERR_EXPIRED (err u105))
 
+(define-constant ERR_SCHEMA_EXISTS (err u106))
+(define-constant ERR_SCHEMA_NOT_FOUND (err u107))
+(define-constant ERR_ALREADY_ENDORSED (err u108))
+
 (define-data-var contract-owner principal tx-sender)
 
 (define-map dids
@@ -228,4 +232,92 @@
   (timestamp uint)
 )
   (map-get? verification-logs { verifier: verifier, holder: holder, credential-id: credential-id, timestamp: timestamp })
+)
+
+
+
+
+(define-map credential-schemas
+  (string-ascii 64)
+  {
+    registrar: principal,
+    name: (string-ascii 128),
+    description: (string-ascii 256),
+    schema-url: (string-ascii 256),
+    registered-at: uint,
+    endorsement-count: uint,
+    active: bool
+  }
+)
+
+(define-map schema-endorsements
+  { schema-hash: (string-ascii 64), endorser: principal }
+  {
+    endorsed-at: uint,
+    endorsement-note: (string-ascii 128)
+  }
+)
+
+(define-public (register-schema
+  (schema-hash (string-ascii 64))
+  (name (string-ascii 128))
+  (description (string-ascii 256))
+  (schema-url (string-ascii 256))
+)
+  (let ((current-block stacks-block-height))
+    (match (map-get? credential-schemas schema-hash)
+      existing-schema ERR_SCHEMA_EXISTS
+      (ok (map-set credential-schemas schema-hash {
+        registrar: tx-sender,
+        name: name,
+        description: description,
+        schema-url: schema-url,
+        registered-at: current-block,
+        endorsement-count: u0,
+        active: true
+      }))
+    )
+  )
+)
+
+(define-public (endorse-schema
+  (schema-hash (string-ascii 64))
+  (endorsement-note (string-ascii 128))
+)
+  (let 
+    (
+      (current-block stacks-block-height)
+      (endorsement-key { schema-hash: schema-hash, endorser: tx-sender })
+    )
+    (match (map-get? credential-schemas schema-hash)
+      schema-info
+      (if (get active schema-info)
+        (match (map-get? schema-endorsements endorsement-key)
+          existing-endorsement ERR_ALREADY_ENDORSED
+          (begin
+            (map-set schema-endorsements endorsement-key {
+              endorsed-at: current-block,
+              endorsement-note: endorsement-note
+            })
+            (ok (map-set credential-schemas schema-hash
+              (merge schema-info { endorsement-count: (+ (get endorsement-count schema-info) u1) })
+            ))
+          )
+        )
+        ERR_SCHEMA_NOT_FOUND
+      )
+      ERR_SCHEMA_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (get-schema (schema-hash (string-ascii 64)))
+  (map-get? credential-schemas schema-hash)
+)
+
+(define-read-only (get-endorsement
+  (schema-hash (string-ascii 64))
+  (endorser principal)
+)
+  (map-get? schema-endorsements { schema-hash: schema-hash, endorser: endorser })
 )
