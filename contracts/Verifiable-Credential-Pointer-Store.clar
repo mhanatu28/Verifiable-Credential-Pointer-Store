@@ -9,6 +9,11 @@
 (define-constant ERR_SCHEMA_NOT_FOUND (err u107))
 (define-constant ERR_ALREADY_ENDORSED (err u108))
 
+(define-constant ERR_DELEGATION_EXISTS (err u109))
+(define-constant ERR_DELEGATION_NOT_FOUND (err u110))
+(define-constant ERR_DELEGATION_EXPIRED (err u111))
+(define-constant ERR_DELEGATION_REVOKED (err u112))
+
 (define-data-var contract-owner principal tx-sender)
 
 (define-map dids
@@ -320,4 +325,147 @@
   (endorser principal)
 )
   (map-get? schema-endorsements { schema-hash: schema-hash, endorser: endorser })
+)
+
+(define-map credential-delegations
+  { holder: principal, delegate: principal, credential-id: (string-ascii 64) }
+  {
+    delegated-at: uint,
+    expires-at: uint,
+    revoked: bool,
+    usage-count: uint,
+    max-uses: (optional uint),
+    purpose: (string-ascii 128)
+  }
+)
+
+(define-map delegation-logs
+  { delegate: principal, holder: principal, credential-id: (string-ascii 64), timestamp: uint }
+  {
+    action: (string-ascii 32),
+    success: bool
+  }
+)
+
+(define-public (delegate-credential
+  (delegate principal)
+  (credential-id (string-ascii 64))
+  (duration uint)
+  (max-uses (optional uint))
+  (purpose (string-ascii 128))
+)
+  (let
+    (
+      (current-block stacks-block-height)
+      (delegation-key { holder: tx-sender, delegate: delegate, credential-id: credential-id })
+      (credential-key { holder: tx-sender, credential-id: credential-id })
+    )
+    (match (map-get? credential-pointers credential-key)
+      credential
+      (match (map-get? credential-delegations delegation-key)
+        existing-delegation ERR_DELEGATION_EXISTS
+        (ok (map-set credential-delegations delegation-key {
+          delegated-at: current-block,
+          expires-at: (+ current-block duration),
+          revoked: false,
+          usage-count: u0,
+          max-uses: max-uses,
+          purpose: purpose
+        }))
+      )
+      ERR_NOT_FOUND
+    )
+  )
+)
+
+(define-public (revoke-delegation
+  (delegate principal)
+  (credential-id (string-ascii 64))
+)
+  (let ((delegation-key { holder: tx-sender, delegate: delegate, credential-id: credential-id }))
+    (match (map-get? credential-delegations delegation-key)
+      delegation
+      (ok (map-set credential-delegations delegation-key (merge delegation { revoked: true })))
+      ERR_DELEGATION_NOT_FOUND
+    )
+  )
+)
+
+(define-public (verify-via-delegation
+  (holder principal)
+  (credential-id (string-ascii 64))
+)
+  (let
+    (
+      (current-block stacks-block-height)
+      (delegation-key { holder: holder, delegate: tx-sender, credential-id: credential-id })
+      (log-key { delegate: tx-sender, holder: holder, credential-id: credential-id, timestamp: current-block })
+    )
+    (match (map-get? credential-delegations delegation-key)
+      delegation
+      (if (get revoked delegation)
+        (begin
+          (map-set delegation-logs log-key { action: "verify", success: false })
+          ERR_DELEGATION_REVOKED
+        )
+        (if (>= current-block (get expires-at delegation))
+          (begin
+            (map-set delegation-logs log-key { action: "verify", success: false })
+            ERR_DELEGATION_EXPIRED
+          )
+          (match (get max-uses delegation)
+            max-count
+            (if (>= (get usage-count delegation) max-count)
+              (begin
+                (map-set delegation-logs log-key { action: "verify", success: false })
+                ERR_DELEGATION_EXPIRED
+              )
+              (begin
+                (map-set credential-delegations delegation-key
+                  (merge delegation { usage-count: (+ (get usage-count delegation) u1) })
+                )
+                (map-set delegation-logs log-key { action: "verify", success: true })
+                (ok (get-credential-pointer holder credential-id))
+              )
+            )
+            (begin
+              (map-set credential-delegations delegation-key
+                (merge delegation { usage-count: (+ (get usage-count delegation) u1) })
+              )
+              (map-set delegation-logs log-key { action: "verify", success: true })
+              (ok (get-credential-pointer holder credential-id))
+            )
+          )
+        )
+      )
+      ERR_DELEGATION_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (get-delegation
+  (holder principal)
+  (delegate principal)
+  (credential-id (string-ascii 64))
+)
+  (map-get? credential-delegations { holder: holder, delegate: delegate, credential-id: credential-id })
+)
+
+(define-read-only (is-delegation-active
+  (holder principal)
+  (delegate principal)
+  (credential-id (string-ascii 64))
+)
+  (match (get-delegation holder delegate credential-id)
+    delegation
+    (and
+      (not (get revoked delegation))
+      (< stacks-block-height (get expires-at delegation))
+      (match (get max-uses delegation)
+        max-count (< (get usage-count delegation) max-count)
+        true
+      )
+    )
+    false
+  )
 )
